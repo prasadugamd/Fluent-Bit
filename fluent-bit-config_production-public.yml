@@ -1,0 +1,133 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluent-bit-config
+  namespace: prd01-mon
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush             10
+        Daemon            Off
+        Log_Level         info
+        Parsers_File      parsers.conf
+        HTTP_Buffer_Size  1MB
+        storage.path      /var/fluent-bit/state/
+        storage.sync      normal
+        storage.checksum  off
+        storage.backlog.mem_limit 50M
+
+    ########################################
+    # 1. KUBERNETES APPLICATION LOGS
+    ########################################
+    [INPUT]
+        Name                  tail
+        Path                  /var/log/containers/*.log
+        Exclude_Path          /var/log/containers/secret-manager-service-broker-v1*.log
+        Parser                cri
+        Tag                   kube.*
+        Refresh_Interval      5
+        Mem_Buf_Limit         30MB
+        Skip_Long_Lines       On
+        DB                    /var/fluent-bit/state/flb_kube.db
+        DB.locking            true
+
+    ########################################
+    # 2. NODE / SYSTEM LOGS
+    ########################################
+    [INPUT]
+        Name              tail
+        Path              /var/log/syslog,/var/log/messages,/var/log/kern.log
+        Tag               node.system
+        Refresh_Interval  5
+        Mem_Buf_Limit     50MB
+        DB                /var/fluent-bit/state/flb_node.db
+        DB.locking        true
+
+    ########################################
+    # 3. SECURITY LOGS
+    ########################################
+    [INPUT]
+        Name              tail
+        Path              /var/log/auth.log,/var/log/sudo.log
+        Tag               security.audit
+        Refresh_Interval  5
+        Mem_Buf_Limit     50MB
+        DB                /var/fluent-bit/state/flb_security.db
+        DB.locking        true
+
+    ########################################
+    # 4. KUBERNETES RUNTIME (kubelet/containerd)
+    ########################################
+    [INPUT]
+        Name              systemd
+        Tag               kube.runtime
+        Systemd_Filter    _SYSTEMD_UNIT=kubelet.service
+        Read_From_Tail    On
+
+    [INPUT]
+        Name              systemd
+        Tag               kube.runtime
+        Systemd_Filter    _SYSTEMD_UNIT=containerd.service
+        Read_From_Tail    On
+
+    ########################################
+    # FILTER
+    ########################################
+    [FILTER]
+        Name                  kubernetes
+        Match                 kube.*
+        Kube_URL              https://kubernetes.default.svc:443
+        Merge_Log             Off
+        Keep_Log              On
+
+    [FILTER]
+        Name                  throttle
+        Match                 kube.*
+        Rate                  1500
+        Window                5
+        Interval              Second
+
+    ########################################
+    # ELASTICSEARCH OUTPUT (container logs only)
+    ########################################
+    [OUTPUT]
+        Name                es
+        Match               kube.*
+        Host                10.57.228.30
+        Port                9200
+        Logstash_Format     On
+        Logstash_Prefix     aks-logs-prod
+        Suppress_Type_Name  On
+        Replace_Dots        On
+        Retry_Limit         False
+        Workers             1
+        Compress            gzip
+        Buffer_Size         2MB
+        net.connect_timeout 30
+
+    ########################################
+    # SPLUNK OUTPUT (HEC) — node/security/runtime only
+    # Replace dummy token with real HEC token before deploy
+    ########################################
+    [OUTPUT]
+        Name                splunk
+        Match               node.system,security.audit,kube.runtime
+        Host                vlemcap002.at.inside
+        Port                8088
+        Splunk_Token        00000000-0000-0000-0000-000000000000
+        TLS                 On
+        TLS.Verify          Off
+        Splunk_Send_Raw     Off
+        Event_Index         a1at--kubernetes_amdocs
+        Event_Sourcetype    fluentbit:kubernetes
+        Retry_Limit         False
+        net.connect_timeout 30
+
+  parsers.conf: |
+    [PARSER]
+        Name   cri
+        Format regex
+        Regex ^(?<time>[^ ]*) (?<stream>stdout|stderr) (?<logtag>[^ ]*) (?<log>.*)$
+        Time_Key time
+        Time_Format %Y-%m-%dT%H:%M:%S.%L
+        Time_Keep On
